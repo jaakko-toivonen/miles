@@ -42,6 +42,9 @@ class Platform:
     tensor_parallel = True
     # the rollout engines' KV cache dtype when --sglang-kv-cache-dtype is left at "auto"; None keeps the engine's choice
     rollout_kv_cache_dtype: str | None = None
+    # the rollout engines' attention backend under deterministic inference when --sglang-attention-backend is unset;
+    # None keeps the engine's choice. SGLang then picks fa3, which ROCm builds do not have, so ROCm uses triton.
+    rollout_deterministic_attention_backend: str | None = "triton" if torch.version.hip is not None else None
     # under --true-on-policy-mode the engine returns log-probs in the trainer's precision (bf16); True: in fp32
     true_on_policy_fp32_logprobs = False
     # torch_tpu lowers rowwise torch._scaled_mm and 2D x 3D torch._scaled_grouped_mm (--titan-fp8-recipe)

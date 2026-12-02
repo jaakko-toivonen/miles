@@ -137,6 +137,62 @@ def test_rollout_kv_cache_dtype_defaults_to_the_platform_choice(
     assert args.sglang_kv_cache_dtype == expected
 
 
+@pytest.mark.parametrize(
+    ("platform_backend", "deterministic", "flag", "expected"),
+    [
+        ("triton", True, None, "triton"),  # ROCm: SGLang's deterministic default (fa3) is not built there
+        ("triton", True, "aiter", "aiter"),  # an explicit backend always wins
+        ("triton", False, None, None),  # without deterministic inference the engine keeps its own choice
+        (None, True, None, None),  # CUDA: SGLang's own deterministic default works
+    ],
+)
+def test_deterministic_inference_uses_the_platform_attention_backend_when_unset(
+    monkeypatch: pytest.MonkeyPatch, platform_backend: str | None, deterministic: bool, flag: str | None, expected
+) -> None:
+    """Left unset under deterministic inference, the attention backend comes from the platform, if it names one."""
+    monkeypatch.setattr(
+        sglang_arguments,
+        "current_platform",
+        SimpleNamespace(rollout_kv_cache_dtype=None, rollout_deterministic_attention_backend=platform_backend),
+    )
+    argv = (["--sglang-enable-deterministic-inference"] if deterministic else []) + (
+        ["--sglang-attention-backend", flag] if flag else []
+    )
+    args = _parse_sglang_args(argv)
+    args.loss_type = None
+    args.rollout_num_gpus_per_engine = 1
+    args.true_on_policy_mode = False
+    args.recompute_logprobs_via_prefill = False
+    args.use_session_server = False
+    args.sglang_router_policy = None
+    args.sglang_router_ip = None
+
+    validate_args(args)
+
+    assert args.sglang_attention_backend == expected
+
+
+def test_true_on_policy_mode_also_gets_the_platform_attention_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """True on-policy mode turns deterministic inference on after parsing, so the backend default must follow it."""
+    monkeypatch.setattr(
+        sglang_arguments,
+        "current_platform",
+        SimpleNamespace(rollout_kv_cache_dtype=None, rollout_deterministic_attention_backend="triton"),
+    )
+    args = _parse_sglang_args([])
+    args.loss_type = None
+    args.rollout_num_gpus_per_engine = 1
+    args.true_on_policy_mode = True
+    args.recompute_logprobs_via_prefill = False
+    args.use_session_server = False
+    args.sglang_router_policy = None
+    args.sglang_router_ip = None
+
+    validate_args(args)
+
+    assert args.sglang_attention_backend == "triton"
+
+
 @pytest.mark.parametrize(("prefix", "inherit"), [("sglang", False), ("eval-sglang", True)])
 def test_deprecated_choice_to_flag_action_prefixes_targets_without_duplicate_default(
     monkeypatch: pytest.MonkeyPatch, prefix: str, inherit: bool

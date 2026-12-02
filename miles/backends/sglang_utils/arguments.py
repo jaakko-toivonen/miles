@@ -175,6 +175,15 @@ def validate_args(args):
         "which miles does not launch; use --sglang-attn-dp-size for attention DP"
     )
 
+    if (
+        args.sglang_enable_deterministic_inference
+        and args.sglang_attention_backend is None
+        and current_platform.rollout_deterministic_attention_backend is not None
+    ):
+        # Only fills an unset flag, so an explicit --sglang-attention-backend still wins. Left unset, SGLang falls back
+        # to its own deterministic default (fa3), which does not exist on every platform: the engine dies at startup.
+        args.sglang_attention_backend = current_platform.rollout_deterministic_attention_backend
+
     if sglang_attention_dp_enabled(attn_dp_size=args.sglang_attn_dp_size):
         args.router_dp_aware = True
 
