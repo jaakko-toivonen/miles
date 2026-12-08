@@ -80,6 +80,9 @@ class _ServerStub:
     def normal_server_cells(self) -> dict[str, _ColocatedCellStub]:
         return {cell_id: cell for cell_id, cell in self.all_server_cells.items() if not cell.is_errored}
 
+    def raise_if_cells_lost(self) -> None:
+        pass
+
 
 def _make_inference_controller(**arg_overrides: object) -> InferenceController:
     return InferenceController(make_args(**arg_overrides), engine_provider=None, router_providers=[])

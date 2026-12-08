@@ -9,8 +9,9 @@ from tests.fast.fixtures.sglang_config_fixtures import resolve_sglang_config, re
 from tests.fast.ray.rollout.conftest import make_args
 
 from miles.backends.sglang_utils.sglang_config import _compute_megatron_num_gpus, _compute_rollout_offset
+from miles.ray.rollout import rollout_server as rollout_server_module
 from miles.ray.rollout.cell_state import CellAddrInfo, StateServing
-from miles.ray.rollout.rollout_server import RolloutServer, create_rollout_servers
+from miles.ray.rollout.rollout_server import CellLostDuringStartupError, RolloutServer, create_rollout_servers
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
 from miles.utils.context_lock import ContextLock
 from miles.utils.workers.worker_spec import HostAndPort, NamedHostAndPorts
@@ -450,6 +451,64 @@ class TestAddCellRollback:
             await srv.add_cell(self._make_meta())
 
             assert list(srv.all_server_cells) == ["inference-engine-0-0-0"]
+            await srv.dispose()
+
+
+class TestStartupWaitWhenACellIsTornDown:
+    """An engine that crashes at startup is torn down by its worker provider and removed from the server."""
+
+    @pytest.fixture(autouse=True)
+    def _fast_polling(self, monkeypatch):
+        monkeypatch.setattr(rollout_server_module, "WAIT_CELLS_INITIAL_DELAY_SECONDS", 0.001)
+        monkeypatch.setattr(rollout_server_module, "WAIT_CELLS_MAX_DELAY_SECONDS", 0.001)
+        monkeypatch.setattr(ServerCell, "init", _noop_async)
+
+    @staticmethod
+    async def _server_after_losing_a_cell(*, ft_components: list[str]) -> RolloutServer:
+        srv = RolloutServer(
+            all_server_cells={},
+            args=make_args(colocate=True, use_fault_tolerance=bool(ft_components), ft_components=ft_components),
+            context_lock=_make_lock(),
+            engine_provider=_StubProvider(),
+            init_expected_num_cells=1,
+        )
+        async with srv.context_lock:
+            await srv.add_cell(TestAddCellRollback()._make_meta(needs_offload=True))
+            await srv.remove_cell("inference-engine-0-0-0")
+        return srv
+
+    @pytest.mark.asyncio
+    async def test_the_wait_fails_at_once_without_rollout_fault_tolerance(self):
+        """Nothing brings a torn-down cell back without rollout fault tolerance, so waiting out the timeout cannot help."""
+        srv = await self._server_after_losing_a_cell(ft_components=[])
+
+        with pytest.raises(CellLostDuringStartupError, match="inference-engine-0-0-0"):
+            await asyncio.wait_for(srv.wait_init_expected_num_cells(), timeout=1)
+
+    @pytest.mark.asyncio
+    async def test_the_wait_accepts_a_replacement_under_rollout_fault_tolerance(self):
+        """With rollout fault tolerance the provider brings up a replacement, so the wait must keep going for it."""
+        srv = await self._server_after_losing_a_cell(ft_components=["rollout"])
+
+        task = asyncio.create_task(srv.wait_init_expected_num_cells())
+        await asyncio.sleep(0.05)
+        assert not task.done()
+
+        async with srv.context_lock:
+            await srv.add_cell(TestAddCellRollback()._make_meta(needs_offload=True, cell_id="inference-engine-0-0-1"))
+        await asyncio.wait_for(task, timeout=5)
+        async with srv.context_lock:
+            await srv.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_cell_re_added_under_the_same_id_is_not_lost(self):
+        """A workers-hash change removes and re-adds the same cell id; that is a restart, not a loss."""
+        srv = await self._server_after_losing_a_cell(ft_components=[])
+        async with srv.context_lock:
+            await srv.add_cell(TestAddCellRollback()._make_meta(needs_offload=True))
+
+        await asyncio.wait_for(srv.wait_init_expected_num_cells(), timeout=1)
+        async with srv.context_lock:
             await srv.dispose()
 
 

@@ -108,6 +108,9 @@ class _RecordingServer:
     def normal_server_cells(self) -> dict:
         return {cell_id: cell for cell_id, cell in self.all_server_cells.items() if not cell.is_errored}
 
+    def raise_if_cells_lost(self) -> None:
+        pass
+
     @property
     def engine_cells(self) -> list:
         self.engine_cells_calls += 1

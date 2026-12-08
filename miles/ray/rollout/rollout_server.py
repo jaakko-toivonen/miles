@@ -24,6 +24,14 @@ WAIT_CELLS_MAX_DELAY_SECONDS = 5.0
 ABORT_ALL_TIMEOUT_SECONDS = 60.0
 
 
+class _CellsNotReadyError(Exception):
+    """Fewer cells are startable than expected; the startup wait retries on this."""
+
+
+class CellLostDuringStartupError(RuntimeError):
+    """A cell died before the run started and nothing will replace it; waiting longer cannot help."""
+
+
 async def create_rollout_servers(
     args,
     context_lock: ContextLock,
@@ -86,6 +94,8 @@ class RolloutServer:
     )
     init_expected_num_cells: int = 0
     serving_registry: ServingRegistry | None = None
+    # Every cell id ever added, so the startup wait can tell a lost cell from one that has not appeared yet.
+    _seen_cell_ids: set[str] = dataclasses.field(default_factory=set, init=False, repr=False)
 
     @property
     @requires_lock
@@ -131,6 +141,7 @@ class RolloutServer:
             serving_registry=self.serving_registry,
         )
         self.all_server_cells[cell_id] = cell
+        self._seen_cell_ids.add(cell_id)
         if not (self.args.colocate and cell_meta.needs_offload):
             try:
                 await cell.init()
@@ -213,16 +224,35 @@ class RolloutServer:
     async def wait_init_expected_num_cells(self, timeout: float = 3600):
         async def _check(remaining_seconds: float) -> None:
             count = self._count_startable_cells()
-            if count < self.init_expected_num_cells:
-                raise Exception(f"Only {count}/{self.init_expected_num_cells} cells of {self.model_name} are ready")
+            if count >= self.init_expected_num_cells:
+                return
+            self.raise_if_cells_lost()
+            raise _CellsNotReadyError(
+                f"Only {count}/{self.init_expected_num_cells} cells of {self.model_name} are ready"
+            )
 
         await retry_until_deadline(
             _check,
             total_seconds=timeout,
-            retry_on=Exception,
+            retry_on=_CellsNotReadyError,
             initial_delay=WAIT_CELLS_INITIAL_DELAY_SECONDS,
             max_delay=WAIT_CELLS_MAX_DELAY_SECONDS,
             log_fields=dict(op="wait_init_expected_num_cells", model_name=self.model_name),
+        )
+
+    @lock_exempt
+    def raise_if_cells_lost(self) -> None:
+        """Raise `CellLostDuringStartupError` if a cell was added and then torn down, and nothing will replace it.
+
+        An errored cell is not counted: it stays in the pool and may recover. A torn-down cell is gone; only rollout
+        fault tolerance would bring up a replacement, so without it a startup wait would go on until its timeout.
+        """
+        torn_down = self._seen_cell_ids - self.all_server_cells.keys()
+        if not torn_down or "rollout" in self.args.ft_components:
+            return
+        raise CellLostDuringStartupError(
+            f"Cells {sorted(torn_down)} of {self.model_name} were torn down and rollout fault tolerance is off, so "
+            "nothing will replace them. See the engine logs above for the cause."
         )
 
     @lock_exempt

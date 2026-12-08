@@ -301,6 +301,10 @@ class InferenceController:
     async def _ensure_cells_ready(self, model_id: str | None = None) -> None:
         deadline = time.monotonic() + CELLS_READY_TIMEOUT_SECONDS
         while True:
+            # A cell that died and was removed no longer shows up below, so a run whose only engine is gone would see
+            # "no pending cells" and go on without an engine. Without rollout fault tolerance nothing replaces it.
+            for srv in self._get_servers_of_model_id(model_id):
+                srv.raise_if_cells_lost()
             cells = [
                 cell for srv in self._get_servers_of_model_id(model_id) for cell in srv.normal_server_cells.values()
             ]

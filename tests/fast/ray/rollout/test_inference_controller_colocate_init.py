@@ -7,6 +7,7 @@ from tests.fast.ray.rollout.conftest import make_args
 
 from miles.ray.rollout import inference_controller as inference_controller_module
 from miles.ray.rollout.inference_controller import InferenceController
+from miles.ray.rollout.rollout_server import CellLostDuringStartupError
 from miles.utils.context_lock import ContextLock
 
 
@@ -39,8 +40,15 @@ class _FakeCell:
 
 
 class _StubServer:
-    def __init__(self, all_server_cells: dict):
+    model_name = "default"
+
+    def __init__(self, all_server_cells: dict, *, lost: list[str] | None = None):
         self.all_server_cells = all_server_cells
+        self._lost = lost or []
+
+    def raise_if_cells_lost(self) -> None:
+        if self._lost:
+            raise CellLostDuringStartupError(f"Cells {self._lost} of {self.model_name} were torn down")
 
     @property
     def normal_server_cells(self) -> dict:
@@ -155,6 +163,13 @@ class TestEnsureCellsReady:
         controller = _make_controller({"default": _StubServer({})}, colocate=True)
 
         await asyncio.wait_for(_ensure_ready_under_lock(controller), timeout=1)
+
+    async def test_an_engine_cell_lost_during_startup_fails_the_run(self):
+        """A dead engine is removed from the pool; waiting for "no pending cells" would let the run go on without one."""
+        controller = _make_controller({"default": _StubServer({}, lost=["inference-engine-0-0-0"])}, colocate=True)
+
+        with pytest.raises(CellLostDuringStartupError, match="inference-engine-0-0-0"):
+            await asyncio.wait_for(_ensure_ready_under_lock(controller), timeout=1)
 
     async def test_the_cells_are_initialized_concurrently(self):
         """Activating a gate blocks until the engine reaches it, so serialising would add minutes per cell."""
