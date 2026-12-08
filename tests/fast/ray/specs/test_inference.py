@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.fast.fixtures.args_fixtures import parse_megatron_test_config
 from tests.fast.fixtures.capability_fixtures import FakeBackendCapability
 from tests.fast.ray.rollout.conftest import make_args, make_inference_controller_config, make_sglang_config_yaml
 from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values.utils import SCALING
@@ -659,6 +660,50 @@ class TestInferenceEngineEnvVars:
         assert _value_for(colocate=True, tp_size=1) == "1"
         assert _value_for(colocate=True, tp_size=1, pp_size=2) == "1"
         assert _value_for(colocate=False, tp_size=2) == "1"
+
+    def test_custom_all_reduce_v2_is_disabled_with_deterministic_inference(self, monkeypatch):
+        """v2 takes over from sglang's deterministic all-reduce, so its results would depend on the engine's gpus."""
+        monkeypatch.delenv("SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2", raising=False)
+
+        def _value_for(*, colocate: bool, tp_size: int) -> str:
+            envs = compute_inference_engine_env_vars(
+                make_args(colocate=colocate),
+                tp_size=tp_size,
+                pp_size=1,
+                health_check_timeout_seconds=20,
+                deterministic_inference=True,
+            )
+            return envs["SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2"]
+
+        assert _value_for(colocate=False, tp_size=2) == "0"
+        assert _value_for(colocate=False, tp_size=1) == "0"
+        assert _value_for(colocate=True, tp_size=2) == "0"
+
+    def test_an_explicit_custom_all_reduce_v2_setting_wins_over_deterministic_inference(self, monkeypatch):
+        monkeypatch.setenv("SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2", "1")
+
+        envs = compute_inference_engine_env_vars(
+            make_args(colocate=False),
+            tp_size=2,
+            pp_size=1,
+            health_check_timeout_seconds=20,
+            deterministic_inference=True,
+        )
+
+        assert envs["SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2"] == "1"
+
+    @pytest.mark.parametrize("deterministic", [False, True])
+    def test_the_engine_launch_follows_its_deterministic_inference_setting(self, monkeypatch, deterministic):
+        """The engine's own sglang setting decides, read from the launch context the way the engine launch reads it."""
+        monkeypatch.delenv("SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2", raising=False)
+        argv = ["--rollout-num-gpus", "2", "--rollout-num-gpus-per-engine", "2"]
+        if deterministic:
+            argv.append("--sglang-enable-deterministic-inference")
+        (spec,) = specs_inference_engine(parse_megatron_test_config(*argv))
+
+        envs = spec.env_var(_make_engine_ctx(spec))
+
+        assert envs["SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2"] == ("0" if deterministic else "1")
 
 
 class TestSpecsInferenceEngine:
